@@ -126,6 +126,21 @@ class VoiceBody(BaseModel):
     strength: float
 
 
+class StreamsBody(BaseModel):
+    on: bool = True
+
+
+class RestoreBody(BaseModel):
+    id: str
+    back: bool = True
+
+
+class QuietBody(BaseModel):
+    person: str
+    start: TimeValue
+    end: TimeValue
+
+
 class PickBody(BaseModel):
     kind: str
     start: TimeValue
@@ -296,6 +311,22 @@ def create_app(cutzo: Cutzo, *, extra_hosts: tuple[str, ...] = ()) -> FastAPI:
     @app.post("/api/episodes/{episode}/whine")
     def whine(episode: str, body: WhineBody, request: Request):
         return cutzo.remove_whine(episode, body.on, body.start, body.end, source=source_of(request))
+
+    @app.post("/api/episodes/{episode}/streams")
+    def streams(episode: str, body: StreamsBody, request: Request):
+        return cutzo.set_stream_cleanup(episode, body.on, source=source_of(request))
+
+    @app.post("/api/episodes/{episode}/streams/restore")
+    def streams_restore(episode: str, body: RestoreBody, request: Request):
+        return cutzo.restore_interruption(episode, body.id, body.back, source=source_of(request))
+
+    @app.post("/api/episodes/{episode}/streams/quiet")
+    def streams_quiet(episode: str, body: QuietBody, request: Request):
+        return cutzo.quiet_stretch(episode, body.person, body.start, body.end, source=source_of(request))
+
+    @app.delete("/api/episodes/{episode}/streams/quiet/{quiet_id}")
+    def streams_unquiet(episode: str, quiet_id: str, request: Request):
+        return cutzo.unquiet_stretch(episode, quiet_id, source=source_of(request))
 
     @app.post("/api/episodes/{episode}/sign-off-timing")
     def sign_off_timing(episode: str, body: SignOffBody, request: Request):

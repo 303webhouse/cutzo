@@ -16,6 +16,7 @@ EXPECTED_TOOLS = {
     "set_camera", "add_chapter", "swap_asset", "list_assets", "export", "check_export",
     "get_activity_log", "show_in_cutzo", "add_highlight", "remove_highlight", "set_dead_air",
     "set_voice_strength", "remove_whine", "transcribe_episode", "mark_segment", "set_title_graphic", "add_extra", "remove_extra", "get_teaser_brief", "save_teaser", "set_recording_order", "set_sign_off_timing", "set_music_right_away",
+    "set_stream_cleanup", "bring_back_interruption", "silence_microphone", "unsilence_microphone",
 }
 
 

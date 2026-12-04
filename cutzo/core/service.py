@@ -33,6 +33,7 @@ from . import captions as captionslib
 from . import effects
 from . import video as videolib
 from . import build as buildlib
+from . import streams as streamlib
 from . import shows as showlib
 from . import teaser as teaserlib
 from . import tones as tonelib
@@ -623,7 +624,8 @@ class Cutzo:
             self._set_stage(ep_id, "voice", "running")
             report = reporter("voice", "Podcast voice")
             report(0.0, STAGE_DETAIL["voice"])
-            _, _, total = buildlib.build_voice(ep_dir, sources, settings, check=ctx.check, report=report)
+            _, _, total, heard = buildlib.build_voice(ep_dir, sources, settings, check=ctx.check, report=report,
+                                                      streams=self._stream_choices(ep))
             for cache in [*ep_dir.glob("waveform*.json"), *ep_dir.glob("section-*.m4a"), *ep_dir.glob("clips/*.f32")]:
                 cache.unlink()  # made from the old voice.f32
             whine = (self._load(ep_id).get("whine") or {}).get("stretches")
@@ -636,8 +638,20 @@ class Cutzo:
             with self._lock:
                 ep = self._load(ep_id)
                 ep["duration"] = total
-                ep["voice"] = {"preset": "Podcast voice", "strength": settings.strength, "steps": settings.steps(),
+                ep["voice"] = {"preset": "Podcast voice", "strength": settings.strength,
+                               "steps": buildlib.voice_steps(settings, heard),
                                "settings": self._voice_settings(ep, show), "made": now_iso()}
+                streams = dict(ep.get("streams") or {})
+                streams.pop("found", None)
+                if heard is not None:  # one recording per person: what stream cleanup did
+                    streams["found"] = {**heard, "made": now_iso()}
+                    note = streamlib.describe(heard)
+                    ep["build_notes"] = [n for n in ep.get("build_notes", []) if not n.startswith("Stream cleanup")] + (
+                        [note] if note else [])
+                if streams:
+                    ep["streams"] = streams
+                else:
+                    ep.pop("streams", None)
                 self._save(ep)
             report(0.97, "Measuring how loud the talking is")
             self._talk_loudness(ep_id, check=ctx.check)
@@ -911,6 +925,165 @@ class Cutzo:
         ctx.step(label, base, "Remaking the listening copy")
         buildlib.preview(ep_dir / "voice.f32", self.guard.writable(ep_dir / "preview.m4a"), check=ctx.check,
                          report=lambda p: ctx.step(label, base + (0.98 - base) * p, "Remaking the listening copy"))
+
+    # ====================================================== stream cleanup
+    # One recording per person: each microphone is silent while its owner isn't talking, and short
+    # sounds made under someone else's talking (interruptions) are taken out (streams.py). The choices
+    # live in ep["streams"]: "on", "restore" (interruptions brought back) and "quiet" (stretches of one
+    # microphone silenced by hand); "found" is the last build's report. Changes are heard after building
+    # again, which reuses the cleaned tracks and so takes minutes.
+    def _stream_choices(self, ep: dict[str, Any]) -> dict[str, Any]:
+        streams = ep.get("streams") or {}
+        return {"on": bool(streams.get("on", True)), "restore": list(streams.get("restore") or []),
+                "quiet": list(streams.get("quiet") or [])}
+
+    def _separate_tracks(self, ep: dict[str, Any]) -> list[dict[str, Any]]:
+        """The recordings of an episode made of one recording per person, else an empty list."""
+        try:
+            chosen, _, _ = buildlib.choose_sources([m for m in ep.get("media", []) if not m.get("problem")])
+        except CutzoError:
+            return []
+        if len(chosen) > 1 and all(m.get("source") == "streamyard-track" for m in chosen):
+            return chosen
+        return []
+
+    def _need_tracks(self, ep: dict[str, Any]) -> list[dict[str, Any]]:
+        if ep.get("sample"):
+            raise CutzoError("Stream cleanup works on real episodes; sample episodes are pretend.")
+        tracks = self._separate_tracks(ep)
+        if not tracks:
+            raise CutzoError("Stream cleanup needs one recording per person (StreamYard's separate tracks).",
+                             hint="This episode has one combined recording, where the voices can't be told apart.")
+        return tracks
+
+    def _change_streams(self, episode: str, change, source: str, action: str) -> dict[str, Any]:
+        """Apply `change(streams, ep, tracks) -> summary` to the episode's stream choices (undoable)."""
+        ep_id = self.resolve_episode(episode)
+        self._need_tracks(self._load(ep_id))
+        with self._lock:
+            self._refuse_if_busy(ep_id, "settings")
+            ep = self._load(ep_id)
+            tracks = self._need_tracks(ep)
+            before = {k: v for k, v in (ep.get("streams") or {}).items() if k != "found"}
+            streams = dict(ep.get("streams") or {})
+            for key in ("restore", "quiet"):
+                streams[key] = [dict(x) for x in streams.get(key) or []]
+            summary = change(streams, ep, tracks)
+            for key in ("restore", "quiet"):
+                if not streams[key]:
+                    streams.pop(key)
+            ep["streams"] = streams
+            if ep["stages"].get("voice") == "done":
+                ep["needs_rebuild"] = True
+                summary += " (build again to hear it; it takes a few minutes)"
+            self._push_history(ep, {"op": "streams", "before": before, "summary": summary})
+            self._save(ep)
+        self._log(source, action, f"{summary} in {_q(ep['title'], 40)}", ep_id)
+        return {"summary": summary, "needs_rebuild": bool(ep.get("needs_rebuild")), "streams": self._streams_view(ep)}
+
+    def set_stream_cleanup(self, episode: str, on: Any = True, source: str = "you") -> dict[str, Any]:
+        """One recording per person: keep each microphone silent while its owner isn't talking (on), or
+        leave every microphone open like a combined recording (off)."""
+        on = bool(on) if not isinstance(on, str) else on.strip().lower() not in ("", "0", "false", "off", "no")
+
+        def change(streams: dict[str, Any], ep: dict[str, Any], tracks: list[dict[str, Any]]) -> str:
+            streams["on"] = on
+            return ("Stream cleanup on: each microphone is silent while its owner isn't talking" if on
+                    else "Stream cleanup off: every microphone stays open")
+        return self._change_streams(episode, change, source, "set_stream_cleanup")
+
+    def restore_interruption(self, episode: str, interruption_id: str, back: Any = True, source: str = "you") -> dict[str, Any]:
+        """Bring back an interruption stream cleanup took out (or, with back=False, take it out again)."""
+        back = bool(back) if not isinstance(back, str) else back.strip().lower() not in ("", "0", "false", "off", "no")
+
+        def change(streams: dict[str, Any], ep: dict[str, Any], tracks: list[dict[str, Any]]) -> str:
+            found = (streams.get("found") or {}).get("interruptions") or []
+            x = next((x for x in found if x["id"] == str(interruption_id).strip()), None)
+            if not x:
+                raise NotFound(f"No interruption called {interruption_id!r} in this episode.",
+                               hint="Their ids are listed by get_episode (like x2-13450) and on the Recordings tab.")
+            where = f"{x['who']}'s {fmt_time(x['start'], precise=True)}\u2013{fmt_time(x['end'], precise=True)}"
+            same = [r for r in streams["restore"] if r.get("id") == x["id"]]
+            if back:
+                if same:
+                    raise CutzoError(f"{where} is already brought back.")
+                streams["restore"].append({"id": x["id"], "track": x["track"], "who": x["who"],
+                                           "start": round(x["start"] - streamlib.BEFORE, 2),
+                                           "end": round(x["end"] + streamlib.AFTER, 2), "by": source, "at": now_iso()})
+                return f"Brought back {where}"
+            if not same:
+                raise CutzoError(f"{where} isn't brought back, so there's nothing to take out again.")
+            streams["restore"] = [r for r in streams["restore"] if r.get("id") != x["id"]]
+            return f"Took out {where} again"
+        return self._change_streams(episode, change, source, "restore_interruption")
+
+    def quiet_stretch(self, episode: str, person: str, start: Any, end: Any, source: str = "you") -> dict[str, Any]:
+        """Silence one person's microphone between two recording times (a cough, a dog, a side remark),
+        whatever stream cleanup decided there. The others' microphones are untouched."""
+        a, b = parse_time(start, name="start"), parse_time(end, name="end")
+        if b <= a:
+            raise CutzoError("The end must be after the start.")
+        if b - a > 600:
+            raise CutzoError("That's more than ten minutes of one microphone. Cut the section instead (everyone goes).")
+
+        def change(streams: dict[str, Any], ep: dict[str, Any], tracks: list[dict[str, Any]]) -> str:
+            m = self._match_person(tracks, person)
+            item = {"id": self._next_id(ep, "q"), "track": m["id"], "who": m.get("person") or m["name"],
+                    "start": round(a, 2), "end": round(b, 2), "by": source, "at": now_iso()}
+            streams["quiet"].append(item)
+            return (f"Silenced {item['who']}'s microphone {fmt_time(a, precise=True)}\u2013{fmt_time(b, precise=True)} "
+                    f"({b - a:.1f} s)")
+        return self._change_streams(episode, change, source, "quiet_stretch")
+
+    def unquiet_stretch(self, episode: str, quiet_id: str, source: str = "you") -> dict[str, Any]:
+        """Take back a stretch silenced by hand."""
+        def change(streams: dict[str, Any], ep: dict[str, Any], tracks: list[dict[str, Any]]) -> str:
+            item = next((q for q in streams["quiet"] if q.get("id") == str(quiet_id).strip()), None)
+            if not item:
+                raise NotFound(f"No silenced stretch called {quiet_id!r} in this episode.")
+            streams["quiet"] = [q for q in streams["quiet"] if q is not item]
+            return (f"{item['who']}'s microphone is no longer silenced at "
+                    f"{fmt_time(item['start'], precise=True)}\u2013{fmt_time(item['end'], precise=True)}")
+        return self._change_streams(episode, change, source, "unquiet_stretch")
+
+    def _match_person(self, tracks: list[dict[str, Any]], person: str) -> dict[str, Any]:
+        want = re.sub(r"[^a-z0-9]", "", str(person or "").lower())
+        names = [m.get("person") or m["name"] for m in tracks]
+        if not want:
+            raise CutzoError(f"Whose microphone? Choose from: {', '.join(names)}.")
+        hits = [m for m in tracks if want in re.sub(r"[^a-z0-9]", "", (m.get("person") or m["name"]).lower())
+                or m["id"] == person]
+        if len(hits) != 1:
+            raise CutzoError(f"\u201c{person}\u201d doesn't match one person here. Choose from: {', '.join(names)}.")
+        return hits[0]
+
+    def _streams_view(self, ep: dict[str, Any]) -> dict[str, Any] | None:
+        """Stream cleanup for the screens and Claude: the choices and what the last build found."""
+        if ep.get("sample") or not self._separate_tracks(ep):
+            return None
+        streams = ep.get("streams") or {}
+        found = streams.get("found") or {}
+        back = {r.get("id") for r in streams.get("restore") or []}
+        taken = []
+        for x in found.get("interruptions") or []:
+            taken.append({**x, "back": x["id"] in back, "start_text": fmt_time(x["start"], precise=True),
+                          "end_text": fmt_time(x["end"], precise=True), "length": round(x["end"] - x["start"], 2)})
+        quiet = [{**q, "start_text": fmt_time(q["start"], precise=True), "end_text": fmt_time(q["end"], precise=True)}
+                 for q in streams.get("quiet") or []]
+        kept = self._ep_dir(ep["id"]) / "tracks"
+        return {
+            "on": bool(streams.get("on", True)),
+            "built": bool(found),
+            "built_on": found.get("on"),
+            "people": found.get("tracks") or [],
+            "interruptions": taken,
+            "taken_out": sum(1 for x in taken if not x["back"]),
+            "brought_back": sum(1 for x in taken if x["back"]),
+            "reactions": len(found.get("reactions") or []) if found.get("words") else None,
+            "quiet": quiet,
+            "quick_rebuild": kept.exists() and any(kept.glob("*.flac")),
+            "summary": streamlib.describe(found) if found else None,
+        }
 
     # ========================================================== transcript
     def get_transcript(self, episode: str, include_cut: bool = False, fmt: str = "text",
@@ -1789,6 +1962,18 @@ class Cutzo:
                 ep.pop("video_title", None)
             else:
                 ep["video_title"] = item["before"]
+            return True
+        if op == "streams":
+            found = (ep.get("streams") or {}).get("found")
+            streams = dict(item.get("before") or {})
+            if found:
+                streams["found"] = found
+            if streams:
+                ep["streams"] = streams
+            else:
+                ep.pop("streams", None)
+            if ep["stages"].get("voice") == "done":
+                ep["needs_rebuild"] = True
             return True
         if op == "asset":
             overrides = ep.setdefault("assets", {})
@@ -2898,6 +3083,7 @@ class Cutzo:
             "extras": ep.get("extras"),
             "teaser": ep.get("teaser"),
             "whine": ep.get("whine"),
+            "streams": self._streams_view(ep),
             "sign_off_after": self._sign_off_after(ep, show),
             "marks": self._marks(ep),
             "has_transcript": bool(self._transcript(ep["id"]).get("words")),

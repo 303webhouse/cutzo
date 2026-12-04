@@ -55,7 +55,8 @@ scripts/setup.ps1, scripts/update.ps1  + Setup Cutzo.bat / Update Cutzo.bat (CRL
     several workers with crossfaded joins, de-esser, compressor, leveller) and its settings.
     Strength 25 ("light") is the default: Nick picked it in a blind listening test (Oct 14).
   - `core/build.py` the real build: choose sources (StreamYard mix vs separate tracks), decode,
-    line up, voice cleanup, previews (`preview.m4a`, `original.m4a`), dead-air suggestions.
+    line up, voice cleanup (separate tracks: stream cleanup, see below), previews (`preview.m4a`,
+    `original.m4a`), dead-air suggestions.
   - `core/recipes.py` each show's layout, copied from Nick's Premiere project (The Dig: intro
     theme under the cold open, bites, stinger before each chapter, sign-off, outro), with kit
     levels relative to the talk loudness. The talk (`voice.f32`) is one channel and measured so,
@@ -180,8 +181,32 @@ scripts/setup.ps1, scripts/update.ps1  + Setup Cutzo.bat / Update Cutzo.bat (CRL
   `Cutzo.remove_whine(on=)` is a job (route `/whine`, connector `remove_whine`, a button under Cleanup strength);
   `ep["whine"]["stretches"]`; it remakes `preview.m4a` and drops caches made from the voice there (waveforms,
   section previews, TV clip copies). A rebuild drops those caches too and takes the stored whine out again.
+- Stream cleanup (Dec 3, The Dig 5.4: the first real episode with one recording per person. Nick: "take out
+  little interruptions and noises that interfere with the clarity of the other streams"). Before it, each track
+  went through the whole voice chain by itself and the tracks were summed; leveling a track by itself
+  (`dynaudnorm`) turns its microphone UP by its full 15.6 dB whenever its owner is silent (measured on 5.4).
+  Now, when every source is a StreamYard person track (`build.separate_tracks`): each track gets only the rumble
+  filter and noise removal (`build.clean_track`, kept as `<episode>/tracks/<media>.flac` with a `.json` stamp and
+  used again while the recording and the strength are the same, so a rebuild takes minutes); speech to text
+  runs on each cleaned track (`build.track_words`, kept as `<media>.words.json`; about a minute per person);
+  `core/streams.py` decides from the tracks' loudness outlines when each microphone is open (its docstring has
+  the rules and numbers: turns stay, laughs stay, a short phrase on top of someone else's talking with words in
+  it is an "interruption" and goes, everything else on a shut microphone is noise); `streams.apply` writes each
+  track with its volume curve and a level-matching gain; `build.mix_streams` sums them and runs the usual
+  finishing (de-essing, compression, leveling) once, on the mix, exactly as for a combined recording. The
+  transcript's who-said-what reads the quieted tracks. `ep["streams"]`: `on`, `restore` (interruptions brought
+  back), `quiet` (stretches of one microphone silenced by hand), `found` (the last build's report: per-person
+  numbers, every interruption with id `x<person>-<centiseconds>` and its words, the laughs kept).
+  `Cutzo.set_stream_cleanup` / `restore_interruption` / `quiet_stretch` / `unquiet_stretch` (undoable, op
+  "streams"; they set `needs_rebuild`), routes `/streams`, `/streams/restore`, `/streams/quiet`, connector
+  `set_stream_cleanup` / `bring_back_interruption` / `silence_microphone` / `unsilence_microphone` and
+  `get_episode(interruption_details=)`, the Stream cleanup block on the Recordings tab. Off = every microphone
+  open, tracks level-matched and mixed. Without speech to text (tests, Linux) every short voice-like sound on
+  top of talking counts as an interruption. Tuned in `lab\xt_*.py` on 5.4's raw tracks (Parakeet makes up words
+  on a track's long silences, "tamb tamb tamb": only words inside sounds already found are used).
 - Episode folders hold `voice.f32` (cleaned talk, recording time), `original.f32`, the two
-  previews, `transcript.json`, `waveform-*.json` caches, `inserts/` (extras' copies), `clips/` (TV copies) and `whine/`. Exports
+  previews, `transcript.json`, `waveform-*.json` caches, `inserts/` (extras' copies), `clips/` (TV copies), `whine/` and,
+  with one recording per person, `tracks/` (each person's cleaned track and its words). Exports
   render `mix.f32` then delete it (video exports also use `work-export/`, deleted after).
 
 ## Rules to keep

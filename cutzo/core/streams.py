@@ -53,6 +53,7 @@ OVER_FLOOR = 12.0  # dB over the track's own background...
 UNDER_TALK = 30.0  # ...or this far under its owner's talking level, whichever is higher
 FLOOR_CAP = 20.0  # ...but never closer to the talking level than this, however loud the room is
 JOIN = 0.25  # seconds: a dip shorter than this inside a word doesn't end a sound
+TALK_OVER_FLOOR = 15.0  # dB: a track whose loudest part isn't this far over its background has nobody talking on it
 BACKGROUND_WINDOW = 30.0  # seconds: the background level is read from the quietest moments of each window
 # 2. Voice
 VOICE_UNDER = 18.0  # dB under the talking level its loudest moment may be
@@ -195,6 +196,8 @@ def _listen(track: Track) -> _Heard:
     floor = background(env)
     gate = np.maximum(np.minimum(floor, talk - FLOOR_CAP - OVER_FLOOR) + OVER_FLOOR, talk - UNDER_TALK)
     active = env >= gate
+    if len(env) and talk < float(np.median(floor)) + TALK_OVER_FLOOR:  # only background: nobody talks on this track
+        active = np.zeros(len(env), dtype=bool)
     sounds = _join(_runs(active), int(round(JOIN / HOP)))
     voiced, voices = [], []
     for a, b in sounds:

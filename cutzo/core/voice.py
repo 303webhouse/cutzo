@@ -4,6 +4,9 @@
     2. Noise removal        DeepFilterNet, with a limit on how far the background is turned down
     3. Finishing            de-essing, gentle compression and leveling (FFmpeg)
 
+With one recording per person, steps 1 and 2 run on each person's track and step 3 on the mix, after
+stream cleanup (see build.py and streams.py).
+
 Everything runs on working files (.f32, mono, 48 kHz) and keeps the timing exactly,
 so cuts made on the original recording still line up. Long recordings are cleaned in
 pieces on several processor cores at once, then joined with short crossfades.
@@ -119,7 +122,7 @@ def clean(src: Path, dst: Path, settings: VoiceSettings, *, work_dir: Path, prog
                               progress=lambda p: report(0.85 + 0.15 * p, "De-essing, compression and leveling"))
         elif current != dst:
             shutil.copyfile(current, dst)
-        _match_length(dst, pcm.frames)
+        match_length(dst, pcm.frames)
         report(1.0, "Done")
         return dst
     finally:
@@ -128,7 +131,7 @@ def clean(src: Path, dst: Path, settings: VoiceSettings, *, work_dir: Path, prog
                 path.unlink(missing_ok=True)
 
 
-def _match_length(path: Path, frames: int) -> None:
+def match_length(path: Path, frames: int) -> None:
     """Pad or trim a working file to exactly `frames` samples (filters can be a few samples off)."""
     have = audio.Pcm(path).frames
     if have == frames:

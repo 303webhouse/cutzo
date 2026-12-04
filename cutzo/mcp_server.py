@@ -74,6 +74,14 @@ How to work:
   space (it goes silent, the time stays), so cutting fillers never rushes the conversation.
 - Recordings stopped and started again: several combined recordings play one after another, in the
   order they were added; set_recording_order changes it (then build again).
+- One recording per person (StreamYard's separate tracks): the build runs stream cleanup. Each
+  microphone is silent while its owner isn't talking, short sounds made on top of someone else's
+  talking (a "yeah", a false start, a cough) are taken out as interruptions, and the voices are matched
+  in level. Turns, laughs and anything said in a pause stay. get_episode's stream_cleanup says what
+  was done (interruption_details=true lists each one). bring_back_interruption restores one,
+  silence_microphone takes a stretch of one person's microphone out by hand, set_stream_cleanup
+  switches it off. Each takes effect when the episode is built again, which reuses the cleaned
+  tracks and takes a few minutes instead of fifteen.
 - Teaser: when Nick asks for the episode teaser (the short description he posts on RSS.com, Spotify
   and Apple), read get_teaser_brief part by part (his style, his past teasers, the edited transcript),
   write it plus a suggested title in his voice, save both with save_teaser and show him the text.
@@ -212,6 +220,35 @@ def _episode_brief(e: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def _streams_brief(st: dict[str, Any] | None, details: bool) -> dict[str, Any] | None:
+    """Stream cleanup (one recording per person) in a few plain numbers."""
+    if not st:
+        return None
+    out: dict[str, Any] = {"on": st["on"]}
+    if not st.get("built"):
+        out["note"] = "Not built with stream cleanup yet: build the episode (again) and it runs."
+        return out
+    if st.get("built_on") != st["on"]:
+        out["note"] = "Switched since the last build: build again to hear it."
+    out["microphones"] = [{
+        "who": p["who"], "open_for": _mmss(p["open"]), "interruptions_taken_out": p["interruptions"],
+        "noise_taken_out_seconds": p["noise_seconds"], "level_change_db": p["gain_db"]} for p in st["people"]]
+    out["interruptions_taken_out"] = st["taken_out"]
+    out["laughs_and_reactions_kept"] = st.get("reactions")
+    out["brought_back"] = [{"id": x["id"], "who": x["who"], "at": x["start_text"]}
+                           for x in st["interruptions"] if x["back"]] or None
+    out["silenced_by_hand"] = [{"id": q["id"], "who": q["who"], "from": q["start_text"], "to": q["end_text"]}
+                               for q in st["quiet"]] or None
+    if details:
+        out["interruptions"] = [{k: v for k, v in {
+            "id": x["id"], "who": x["who"], "at": x["start_text"], "said": x.get("said") or None,
+            "seconds": x["length"], "brought_back": x["back"] or None}.items() if v is not None}
+            for x in st["interruptions"]]
+    elif st["interruptions"]:
+        out["interruptions"] = "Not listed; call get_episode with interruption_details=true to see each one."
+    return {k: v for k, v in out.items() if v is not None}
+
+
 # ------------------------------------------------------------------ tools
 @server.tool(annotations=READ, structured_output=False)
 def list_shows() -> dict[str, Any]:
@@ -237,9 +274,12 @@ def get_episode(
     episode: Episode,
     dead_air_details: Annotated[bool, Field(description="List every automatic dead-air cut (there can be hundreds). "
                                                         "Leave false to get just their count.")] = False,
+    interruption_details: Annotated[bool, Field(description="One recording per person: list every interruption stream "
+                                                            "cleanup took out (there can be hundreds), with its id.")] = False,
 ) -> dict[str, Any]:
     """Everything about one episode: recordings, stages, cuts (with ids), chapters, show-kit choices, exports.
-    Automatic dead-air cuts are summarized unless dead_air_details is true."""
+    Automatic dead-air cuts are summarized unless dead_air_details is true; so are the interruptions stream
+    cleanup took out (episodes with one recording per person) unless interruption_details is true."""
     e = engine.call("GET", _ep(episode))
     out = _episode_brief(e)
     cuts = [x for x in e["edits"] if x["type"] == "cut"]
@@ -285,6 +325,7 @@ def get_episode(
         "chapter_list_file": (e.get("extras") or {}).get("chapters_file"),
         "voice_cleanup": ({"strength": e["voice_settings"]["strength"], "steps": (e.get("voice") or {}).get("steps")}
                           if e.get("voice_settings") else None),
+        "stream_cleanup": _streams_brief(e.get("streams"), interruption_details),
         "whine_taken_out": ([{"from": _mmss(w["start"]), "to": _mmss(w["end"]),
                               "pitch_hz": [t["hz"] for t in w["tones"]]} for w in e["whine"]["stretches"]]
                             if e.get("whine") else None),
@@ -666,6 +707,57 @@ def set_voice_strength(
     """How strongly this episode's voices are cleaned. Takes effect when the episode is built again
     (build_episode)."""
     res = engine.call("POST", _ep(episode) + "/voice", {"strength": strength})
+    return {"done": res["summary"], "rebuild_needed": res["needs_rebuild"]}
+
+
+@server.tool(annotations=CHANGE, structured_output=False)
+def set_stream_cleanup(
+    episode: Episode,
+    on: Annotated[bool, Field(description="True (the default for every episode with one recording per person): each "
+                                          "microphone is silent while its owner isn't talking. False: every microphone "
+                                          "stays open, like a combined recording.")] = True,
+) -> dict[str, Any]:
+    """Episodes with one recording per person: switch stream cleanup on or off. Takes effect when the episode
+    is built again (build_episode; a few minutes, the cleaned tracks are reused)."""
+    res = engine.call("POST", _ep(episode) + "/streams", {"on": on})
+    return {"done": res["summary"], "rebuild_needed": res["needs_rebuild"]}
+
+
+@server.tool(annotations=CHANGE, structured_output=False)
+def bring_back_interruption(
+    episode: Episode,
+    interruption_id: Annotated[str, Field(description="The id from get_episode(interruption_details=true), like 'x2-13450'.")],
+    take_out_again: Annotated[bool, Field(description="True to reverse an earlier bring-back.")] = False,
+) -> dict[str, Any]:
+    """Bring back one interruption that stream cleanup took out (a laugh or a remark worth keeping). Takes
+    effect when the episode is built again (a few minutes). undo_last_change reverses it."""
+    res = engine.call("POST", _ep(episode) + "/streams/restore", {"id": interruption_id, "back": not take_out_again})
+    return {"done": res["summary"], "rebuild_needed": res["needs_rebuild"]}
+
+
+@server.tool(annotations=CHANGE, structured_output=False)
+def silence_microphone(
+    episode: Episode,
+    person: Annotated[str, Field(description="Whose microphone: a name from get_episode's recordings (part of it is enough).")],
+    start: Time,
+    end: Time,
+) -> dict[str, Any]:
+    """Episodes with one recording per person: silence ONE person's microphone between two times (a cough,
+    a dog, a remark to someone off the call) and leave everyone else's as it is. Nothing is cut: the
+    conversation keeps its length. Takes effect when the episode is built again (a few minutes)."""
+    res = engine.call("POST", _ep(episode) + "/streams/quiet", {"person": person, "start": start, "end": end})
+    return {"done": res["summary"], "rebuild_needed": res["needs_rebuild"],
+            "silenced": [{"id": q["id"], "who": q["who"], "from": q["start_text"], "to": q["end_text"]}
+                         for q in res["streams"]["quiet"]]}
+
+
+@server.tool(annotations=CHANGE, structured_output=False)
+def unsilence_microphone(
+    episode: Episode,
+    silence_id: Annotated[str, Field(description="The id from get_episode's stream_cleanup.silenced_by_hand, like 'q31'.")],
+) -> dict[str, Any]:
+    """Take back a stretch silenced with silence_microphone."""
+    res = engine.call("DELETE", _ep(episode) + "/streams/quiet/" + urllib.parse.quote(silence_id.strip(), safe=""))
     return {"done": res["summary"], "rebuild_needed": res["needs_rebuild"]}
 
 

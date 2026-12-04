@@ -287,12 +287,14 @@ export async function render(main, params, ctx) {
                 h("li", {}, h("b", {}, "Auto-edit: "), "suggests cuts for dead air and filler words, and chapters."))
             : h("ol", { class: "steps-list" },
                 h("li", {}, h("b", {}, "Sync: "), "lines up everyone's recordings (StreamYard's file names, then by sound)."),
-                h("li", {}, h("b", {}, "Podcast voice: "), "removes background noise, softens harsh S sounds, evens out voices."),
+                h("li", {}, h("b", {}, "Podcast voice: "), "removes background noise, softens harsh S sounds, evens out voices.",
+                  ep.streams ? " With one recording per person, each microphone is kept silent while its owner isn't talking." : ""),
                 h("li", {}, h("b", {}, "Transcribe: "), "writes down every word with its time, “um”s included, on your graphics card."),
                 h("li", {}, h("b", {}, "Auto-edit: "), "finds long silences and suggests shortening them.")),
           built() ? h("p", { class: "small muted" }, "Building again replaces Cutzo's suggestions. Your own cuts and chapters, and Claude's, stay.") : null,
           ep.sample ? h("p", { class: "small muted" }, "Sample episode: these steps are pretend and use a short test clip.") : null,
           ep.voice_settings ? cleanupControl() : null,
+          ep.streams ? streamControl() : null,
           ep.voice_settings && built() ? whineControl() : null,
           h("div", { class: "row" },
             h("button", { class: "btn btn-primary", disabled: !media.length || (ep.busy || []).length > 0, onclick: build }, built() ? "Build again" : "Build episode"),
@@ -579,6 +581,52 @@ export async function render(main, params, ctx) {
       h("span", {}, "Cleanup strength: ", out, " of 100"),
       slider,
       h("span", { class: "hint" }, "How far background noise is turned down. 25 is the light setting you picked in the listening test. Build again to hear a change."));
+  }
+
+  // One recording per person: each microphone silent while its owner isn't talking (stream cleanup).
+  function streamControl() {
+    const st = ep.streams;
+    const busy = (ep.busy || []).length > 0;
+    const send = (path, body, method = "POST") => act(() => api(epPath(ep.id) + path, { method, body }), (r) => r.summary);
+    const box = h("input", {
+      type: "checkbox", checked: st.on, disabled: busy,
+      onchange: (e) => send("/streams", { on: e.target.checked }),
+    });
+    const parts = [
+      h("label", { class: "toggle-line" }, box, "Stream cleanup (one recording per person)"),
+      h("span", { class: "hint" }, "Keeps each microphone silent while its owner isn't talking, and takes out short sounds made on top of someone else's talking: a “yeah”, a false start, a cough. Turns, laughs and anything said in a pause stay. Build again to hear a change; the cleaned tracks are kept, so it takes a few minutes."),
+    ];
+    if (!st.built) {
+      parts.push(h("span", { class: "hint" }, "It runs the next time you build."));
+      return h("div", { class: "field", style: { marginTop: "12px" } }, parts);
+    }
+    if (st.built_on !== st.on) parts.push(h("span", { class: "hint check-fail" }, "Switched since the last build: build again to hear it."));
+    if (st.people.length && st.built_on) {
+      parts.push(h("ul", { class: "small", style: { margin: "0", paddingLeft: "18px", fontWeight: "400" } }, st.people.map((p) => h("li", {},
+        h("b", {}, p.who), `: microphone open for ${fmtDur(p.open)}; ${plural(p.interruptions, "interruption")} and ${Math.round(p.noise_seconds)} s of noise taken out`,
+        Math.abs(p.gain_db) >= 0.5 ? `; turned ${p.gain_db > 0 ? "up" : "down"} ${Math.abs(p.gain_db).toFixed(1)} dB to match the others` : ""))));
+    }
+    if (st.interruptions.length) {
+      parts.push(h("details", { class: "dead-list" },
+        h("summary", {}, `${plural(st.taken_out, "interruption")} taken out`, st.brought_back ? `, ${st.brought_back} brought back` : ""),
+        h("p", { class: "small muted", style: { fontWeight: "400" } }, "To hear one, go to Review, tick “Hear the original” and play from its time. Bringing one back takes effect when you build again."),
+        h("div", { class: "table-wrap" }, h("table", { class: "grid", style: { fontWeight: "400" } },
+          h("thead", {}, h("tr", {}, h("th", {}, "At"), h("th", {}, "Who"), st.interruptions.some((x) => x.said) ? h("th", {}, "Said") : null, h("th", {}, "Length"), h("th", {}, ""))),
+          h("tbody", {}, st.interruptions.map((x) => h("tr", {},
+            h("td", { class: "num" }, x.start_text),
+            h("td", {}, x.who, x.back ? h("span", { class: "tag tag-ok", style: { marginLeft: "8px" } }, "Brought back") : null),
+            st.interruptions.some((y) => y.said) ? h("td", {}, x.said ? `\u201c${x.said}\u201d` : "") : null,
+            h("td", { class: "num" }, `${x.length.toFixed(1)} s`),
+            h("td", {}, h("button", {
+              class: "btn btn-quiet btn-small", disabled: busy,
+              onclick: () => send("/streams/restore", { id: x.id, back: !x.back }),
+            }, x.back ? "Take out again" : "Bring back")))))))));
+    }
+    if (st.quiet.length) {
+      parts.push(h("span", { class: "hint" }, "Silenced by hand: ", st.quiet.map((q, k) => [k ? "; " : "", `${q.who} ${q.start_text} to ${q.end_text} `,
+        h("button", { class: "btn btn-quiet btn-small", disabled: busy, onclick: () => send(`/streams/quiet/${encodeURIComponent(q.id)}`, undefined, "DELETE") }, "Undo")])));
+    }
+    return h("div", { class: "field", style: { marginTop: "12px" } }, parts);
   }
 
   function whineControl() {
