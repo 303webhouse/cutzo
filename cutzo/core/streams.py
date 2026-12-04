@@ -25,8 +25,13 @@ How it decides (tuned on The Dig 5.4, Dec 3, 2026: three StreamYard tracks, 1 h 
    is talking, and has the floor through pauses up to FLOOR_GAP.
 4. A shorter phrase stays if it is within NEAR_TURN of its owner's own turn (that turn's first or last
    words), or if less than UNDER of it lands on someone else's talking: a "yeah" in the talker's pause
-   stays, one on top of their words goes. What goes is an interruption.
-5. What stays gets room before and after, follows its sound down to the background, takes the breath
+   stays, one on top of their words goes.
+5. What lands on someone else's talking is told apart by speech to text on that person's own track (when
+   the build has it): words ("yeah", "right", a false start) make it an interruption, which goes and is
+   listed with what was said; no words but loud (within REACTION_UNDER dB of the talking level for
+   REACTION_MIN) is a laugh or another reaction, which stays; no words and quiet is noise. Without speech
+   to text, everything short on top of someone's talking counts as an interruption.
+6. What stays gets room before and after, follows its sound down to the background, takes the breath
    before it along, and stays open through its owner's own pauses (up to HOLD) while nobody else talks.
 """
 
@@ -61,7 +66,12 @@ FLOOR_GAP = 0.8
 # 4. Short phrases
 NEAR_TURN = 1.0
 UNDER = 0.5
-# 5. What stays
+# 5. Words or a laugh
+REACTION_UNDER = 6.0  # dB under the talking level its loudest moment may be
+REACTION_MIN = 0.2  # seconds of sound
+WORD_ROOM = 0.10  # seconds either side of a phrase where a word still counts as part of it
+LAUGHS = {"ha", "hah", "haha", "hahaha", "hahahaha", "heh", "hehe", "hehehe"}  # speech to text's ways of writing a laugh
+# 6. What stays
 BEFORE, AFTER = 0.10, 0.20  # seconds of room kept before and after
 REACH_BEFORE, REACH_AFTER = 0.25, 0.40  # how far to follow a sound down to the background
 ABOVE_FLOOR = 8.0  # dB over the background that still counts as part of the sound
@@ -91,8 +101,10 @@ class Phrase:
     sound: float  # seconds of sound in it
     longest: float  # its longest unbroken sound, seconds
     peak: float  # dB
-    kind: str = ""  # "turn", "edge" (first or last words of a turn), "aside" (in the clear) or "interruption"
-    under: float = 0.0  # share of it that falls while someone else has the floor
+    kind: str = ""  # "turn", "edge" (first or last words of a turn), "aside" (in the clear), "reaction" (a laugh
+    # on top of someone's talking), "interruption" (words on top of someone's talking) or "noise"
+    under: float = 0.0  # share of it that lands on someone else's talking
+    said: str | None = None  # an interruption's words, when speech to text heard the track
 
 
 @dataclass
@@ -278,16 +290,34 @@ def subtract(ranges: Iterable[Range], holes: Iterable[Range]) -> list[Range]:
     return out
 
 
+def _said(heard_words: tuple[list[float], list[str]] | None, a: float, b: float) -> str | None:
+    """The words this person says between two recording times (None when their track wasn't transcribed);
+    laughs written out as words don't count."""
+    if heard_words is None:
+        return None
+    mids, texts = heard_words
+    i, j = bisect.bisect_left(mids, a - WORD_ROOM), bisect.bisect_right(mids, b + WORD_ROOM)
+    words = [w for w in texts[i:j] if "".join(c for c in w.lower() if c.isalpha()) not in LAUGHS]
+    return " ".join(words)
+
+
 def _wanted(items: Iterable[dict[str, Any]] | None, track_id: str) -> list[Range]:
     return [(float(x["start"]), float(x["end"])) for x in items or [] if x.get("track") == track_id]
 
 
 def analyse(tracks: list[Track], *, on: bool = True, restore: Iterable[dict[str, Any]] | None = None,
-            quiet: Iterable[dict[str, Any]] | None = None) -> Result:
+            quiet: Iterable[dict[str, Any]] | None = None,
+            words: dict[str, list[tuple[float, float, str]]] | None = None) -> Result:
     """Decide what each microphone keeps. `restore` and `quiet` are Nick's own choices, as
     {"track": id, "start": s, "end": s}: stretches to bring back, and stretches to silence.
+    `words` is speech to text on each person's own track, as track id -> [(start, end, word)] in
+    recording time; with it, laughs on top of someone's talking stay and interruptions come with their words.
     With on=False every microphone stays open (the tracks are only matched in level and mixed)."""
     heard = [_listen(t) for t in tracks]
+    spoken_by: dict[str, tuple[list[float], list[str]]] = {}
+    for track_id, items in (words or {}).items():
+        ordered = sorted(((float(a) + float(b)) / 2, str(w)) for a, b, w in items)
+        spoken_by[track_id] = ([m for m, _ in ordered], [w for _, w in ordered])
     total = max((len(t.env) for t in tracks), default=0) * HOP
     keeps: dict[str, list[Range]] = {}
     interruptions: list[dict[str, Any]] = []
@@ -305,8 +335,17 @@ def analyse(tracks: list[Track], *, on: bool = True, restore: Iterable[dict[str,
         for p in h.phrases:
             if not p.kind:
                 p.under = float(talked_over[p.a:p.b].mean()) if p.b > p.a else 0.0
-                p.kind = "interruption" if p.under >= UNDER else "aside"
-            if p.kind == "interruption":
+                if p.under < UNDER:
+                    p.kind = "aside"
+                else:
+                    p.said = _said(spoken_by.get(h.track.id), p.a * HOP, p.b * HOP)
+                    if p.said is None or p.said:
+                        p.kind = "interruption"
+                    elif p.peak >= h.talk - REACTION_UNDER and p.sound >= REACTION_MIN:
+                        p.kind = "reaction"
+                    else:
+                        p.kind = "noise"
+            if p.kind in ("interruption", "noise"):
                 continue
             a, b = _stretch(h, p)
             kept.append((max(0.0, a * HOP - BEFORE), min(total, b * HOP + AFTER)))
@@ -330,7 +369,7 @@ def analyse(tracks: list[Track], *, on: bool = True, restore: Iterable[dict[str,
             interruptions.append({
                 "id": f"x{k + 1}-{int(round(a * 100))}", "track": h.track.id, "who": h.track.name,
                 "start": a, "end": b, "sound": round(p.sound, 2), "level": round(p.peak - h.talk, 1),
-                "under": round(p.under, 2), "back": back})
+                "under": round(p.under, 2), "said": p.said, "back": back})
         shut = np.ones(n, dtype=bool)  # readings where this microphone is silent
         for a, b in own:
             shut[int(a / HOP):int(np.ceil(b / HOP))] = False
@@ -342,6 +381,7 @@ def analyse(tracks: list[Track], *, on: bool = True, restore: Iterable[dict[str,
             "background_db": round(float(np.median(h.floor)), 1) if n else None,
             "open": round(float((~shut).sum()) * HOP, 1),
             "turns": sum(1 for p in h.phrases if p.kind == "turn"),
+            "reactions": sum(1 for p in h.phrases if p.kind == "reaction"),
             "interruptions": sum(1 for x in interruptions if x["track"] == h.track.id and not x["back"]),
             "interruption_seconds": round(float((h.active & shut & spoken).sum()) * HOP, 1),
             "noise_seconds": round(float((h.active & shut & ~spoken).sum()) * HOP, 1),
