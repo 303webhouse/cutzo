@@ -111,13 +111,15 @@ class Phrase:
 class Result:
     keeps: dict[str, list[Range]]  # track id -> stretches at full volume, recording time
     gains: dict[str, float]  # track id -> dB to match the voices' levels
-    interruptions: list[dict[str, Any]]  # what was taken out for being under someone else
+    interruptions: list[dict[str, Any]]  # what was taken out for being on top of someone else's talking
     tracks: list[dict[str, Any]]  # numbers for each track, for the report
+    reactions: list[dict[str, Any]] = field(default_factory=list)  # laughs on top of talking that stayed
     on: bool = True
-    notes: list[str] = field(default_factory=list)
+    heard_words: bool = False  # speech to text was there to tell words from laughs
 
     def report(self) -> dict[str, Any]:
-        return {"on": self.on, "tracks": self.tracks, "interruptions": self.interruptions, "notes": self.notes}
+        return {"on": self.on, "words": self.heard_words, "tracks": self.tracks,
+                "interruptions": self.interruptions, "reactions": self.reactions}
 
 
 # ------------------------------------------------------------------ measuring
@@ -321,6 +323,7 @@ def analyse(tracks: list[Track], *, on: bool = True, restore: Iterable[dict[str,
     total = max((len(t.env) for t in tracks), default=0) * HOP
     keeps: dict[str, list[Range]] = {}
     interruptions: list[dict[str, Any]] = []
+    reactions: list[dict[str, Any]] = []
     numbers: list[dict[str, Any]] = []
     for k, h in enumerate(heard):
         n = len(h.track.env)
@@ -363,6 +366,10 @@ def analyse(tracks: list[Track], *, on: bool = True, restore: Iterable[dict[str,
         own = merge(subtract(merge(own + _wanted(restore, h.track.id)), _wanted(quiet, h.track.id)))
         keeps[h.track.id] = own
         gone = [p for p in h.phrases if p.kind == "interruption"] if on else []
+        if on:
+            reactions += [{"track": h.track.id, "who": h.track.name, "start": round(p.a * HOP, 2),
+                           "end": round(p.b * HOP, 2), "level": round(p.peak - h.talk, 1)}
+                          for p in h.phrases if p.kind == "reaction"]
         for p in gone:
             a, b = round(p.a * HOP, 2), round(p.b * HOP, 2)
             back = any(ra <= a and rb >= b for ra, rb in own)
@@ -387,10 +394,12 @@ def analyse(tracks: list[Track], *, on: bool = True, restore: Iterable[dict[str,
             "noise_seconds": round(float((h.active & shut & ~spoken).sum()) * HOP, 1),
         })
     interruptions.sort(key=lambda x: (x["start"], x["id"]))
+    reactions.sort(key=lambda x: x["start"])
     gains = match_levels(heard)
     for row in numbers:
         row["gain_db"] = gains[row["track"]]
-    return Result(keeps=keeps, gains=gains, interruptions=interruptions, tracks=numbers, on=on)
+    return Result(keeps=keeps, gains=gains, interruptions=interruptions, tracks=numbers, reactions=reactions, on=on,
+                  heard_words=words is not None)
 
 
 def match_levels(heard: list[_Heard]) -> dict[str, float]:
@@ -467,6 +476,8 @@ def describe(report: dict[str, Any] | None) -> str | None:
         return "Stream cleanup is off: every microphone stays open."
     count = sum(1 for x in report.get("interruptions", []) if not x.get("back"))
     noise = sum(t.get("noise_seconds") or 0 for t in report["tracks"])
+    laughs = len(report.get("reactions") or [])
     return (f"Stream cleanup: each microphone is silent while its owner isn't talking; "
-            f"{count} short interruption{'s' if count != 1 else ''} under someone else taken out, "
-            f"and {noise / 60:.0f} min of clicks, breaths and other noise.")
+            f"{count} short interruption{'s' if count != 1 else ''} on top of someone else's talking taken out"
+            + (f" ({laughs} laughs and reactions kept)" if report.get("words") else "")
+            + f", and {noise:.0f} s of clicks, breaths and other noise.")
