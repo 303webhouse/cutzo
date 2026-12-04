@@ -20,11 +20,12 @@ How it decides (tuned on The Dig 5.4, Dec 3, 2026: three StreamYard tracks, 1 h 
    loud its owner talks, whichever is higher. Dips shorter than JOIN don't end a sound.
 2. Voice: a sound whose loudest moment comes within VOICE_UNDER dB of the talking level and that lasts
    VOICE_MIN. Everything else (a click, a breath, a bump) is noise.
-3. Phrases: voices closer together than PHRASE_GAP. A phrase with TURN_SOUND seconds of sound in it, or
-   one unbroken sound of TURN_ONE, is a turn: its owner has the floor, through pauses up to FLOOR_GAP.
+3. Phrases: voices closer together than PHRASE_GAP. A phrase with TURN_SOUND seconds of sound in it, one
+   unbroken sound of TURN_ONE, or TURN_SPAN from start to end (a laugh is mostly gaps) is a turn: its owner
+   is talking, and has the floor through pauses up to FLOOR_GAP.
 4. A shorter phrase stays if it is within NEAR_TURN of its owner's own turn (that turn's first or last
-   words), or if less than UNDER of it falls while someone else has the floor. Otherwise it is an
-   interruption and goes.
+   words), or if less than UNDER of it lands on someone else's talking: a "yeah" in the talker's pause
+   stays, one on top of their words goes. What goes is an interruption.
 5. What stays gets room before and after, follows its sound down to the background, takes the breath
    before it along, and stays open through its owner's own pauses (up to HOLD) while nobody else talks.
 """
@@ -53,8 +54,9 @@ VOICE_UNDER = 18.0  # dB under the talking level its loudest moment may be
 VOICE_MIN = 0.12  # seconds
 # 3. Phrases and turns
 PHRASE_GAP = 0.5
-TURN_SOUND = 1.0
+TURN_SOUND = 0.7
 TURN_ONE = 0.8
+TURN_SPAN, TURN_SPAN_SOUND = 1.0, 0.5  # this long from start to end, with at least this much sound in it
 FLOOR_GAP = 0.8
 # 4. Short phrases
 NEAR_TURN = 1.0
@@ -169,7 +171,8 @@ class _Heard:
     starts: list[int]  # where each sound starts (for looking one up)
     voiced: list[bool]  # which of them are voices
     phrases: list[Phrase]
-    has_floor: np.ndarray  # readings where this person has the floor
+    has_floor: np.ndarray  # readings where this person has the floor (their turns and the short pauses in them)
+    talking: np.ndarray  # readings where a turn of theirs is actually sounding
 
 
 def _listen(track: Track) -> _Heard:
@@ -195,15 +198,18 @@ def _listen(track: Track) -> _Heard:
         else:
             phrases.append(Phrase(a, b, sound, (b - a) * HOP, peak))
     has_floor = np.zeros(len(env), dtype=bool)
+    talking = np.zeros(len(env), dtype=bool)
     last_end = None
     hold = int(round(FLOOR_GAP / HOP))
     for p in phrases:
-        if p.sound >= TURN_SOUND or p.longest >= TURN_ONE:
+        if (p.sound >= TURN_SOUND or p.longest >= TURN_ONE
+                or ((p.b - p.a) * HOP >= TURN_SPAN and p.sound >= TURN_SPAN_SOUND)):
             p.kind = "turn"
             start = last_end if last_end is not None and p.a - last_end < hold else p.a
             has_floor[start:p.b] = True
+            talking[p.a:p.b] = active[p.a:p.b]
             last_end = p.b
-    return _Heard(track, talk, floor, active, sounds, [a for a, _ in sounds], voiced, phrases, has_floor)
+    return _Heard(track, talk, floor, active, sounds, [a for a, _ in sounds], voiced, phrases, has_floor, talking)
 
 
 # ------------------------------------------------------------------- deciding
@@ -288,15 +294,17 @@ def analyse(tracks: list[Track], *, on: bool = True, restore: Iterable[dict[str,
     numbers: list[dict[str, Any]] = []
     for k, h in enumerate(heard):
         n = len(h.track.env)
-        others = np.zeros(n, dtype=bool)
+        others = np.zeros(n, dtype=bool)  # someone else has the floor
+        talked_over = np.zeros(n, dtype=bool)  # someone else's turn is sounding
         for j, o in enumerate(heard):
             if j != k:
                 others[:len(o.has_floor)] |= o.has_floor[:n]
+                talked_over[:len(o.talking)] |= o.talking[:n]
         _near_own_turn(h)
         kept: list[Range] = []
         for p in h.phrases:
             if not p.kind:
-                p.under = float(others[p.a:p.b].mean()) if p.b > p.a else 0.0
+                p.under = float(talked_over[p.a:p.b].mean()) if p.b > p.a else 0.0
                 p.kind = "interruption" if p.under >= UNDER else "aside"
             if p.kind == "interruption":
                 continue
